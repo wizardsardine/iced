@@ -1,4 +1,4 @@
-use crate::subscription::{Event, Hasher, Recipe};
+use crate::subscription::{Event, EventFilter, Hasher, Recipe};
 use crate::{BoxFuture, MaybeSend};
 
 use futures::channel::mpsc;
@@ -23,6 +23,7 @@ pub struct Tracker {
 pub struct Execution {
     _cancel: futures::channel::oneshot::Sender<()>,
     listener: Option<futures::channel::mpsc::Sender<Event>>,
+    filters: Vec<EventFilter>,
 }
 
 impl Tracker {
@@ -90,6 +91,7 @@ impl Tracker {
             let (event_sender, event_receiver) =
                 futures::channel::mpsc::channel(100);
 
+            let filters = recipe.filters();
             let mut receiver = receiver.clone();
             let mut stream = recipe.stream(event_receiver.boxed());
 
@@ -117,6 +119,7 @@ impl Tracker {
                     } else {
                         Some(event_sender)
                     },
+                    filters,
                 },
             );
 
@@ -141,7 +144,13 @@ impl Tracker {
     pub fn broadcast(&mut self, event: Event) {
         self.subscriptions
             .values_mut()
-            .filter_map(|connection| connection.listener.as_mut())
+            .filter_map(|connection| {
+                if connection.filters.iter().all(|filter| filter(&event)) {
+                    connection.listener.as_mut()
+                } else {
+                    None
+                }
+            })
             .for_each(|listener| {
                 if let Err(error) = listener.try_send(event.clone()) {
                     log::warn!(
@@ -149,5 +158,60 @@ impl Tracker {
                     );
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{Point, event, mouse, window};
+    use rustc_hash::FxHashMap;
+
+    fn only_window(event: &Event) -> bool {
+        matches!(
+            event,
+            Event::Interaction {
+                event: event::Event::Window(_),
+                ..
+            }
+        )
+    }
+
+    fn interaction(event: event::Event) -> Event {
+        Event::Interaction {
+            window: window::Id::unique(),
+            event,
+            status: event::Status::Ignored,
+        }
+    }
+
+    #[test]
+    fn broadcast_does_not_queue_filtered_events() {
+        let (cancel, _) = futures::channel::oneshot::channel();
+        let (sender, mut receiver) = futures::channel::mpsc::channel(1);
+        let window_event =
+            interaction(event::Event::Window(window::Event::CloseRequested));
+
+        let mut tracker = Tracker {
+            subscriptions: FxHashMap::from_iter([(
+                0,
+                Execution {
+                    _cancel: cancel,
+                    listener: Some(sender),
+                    filters: vec![only_window],
+                },
+            )]),
+        };
+
+        tracker.broadcast(interaction(event::Event::Mouse(
+            mouse::Event::CursorMoved {
+                position: Point::ORIGIN,
+            },
+        )));
+        tracker.broadcast(window_event.clone());
+
+        assert!(
+            matches!(receiver.try_next(), Ok(Some(event)) if event == window_event)
+        );
     }
 }

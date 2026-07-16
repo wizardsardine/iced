@@ -37,6 +37,9 @@ pub enum Event {
 /// It is the input of a [`Subscription`].
 pub type EventStream = BoxStream<Event>;
 
+/// A predicate deciding whether a [`Recipe`] should receive an [`Event`].
+pub type EventFilter = fn(&Event) -> bool;
+
 /// The hasher used for identifying subscriptions.
 pub type Hasher = rustc_hash::FxHasher;
 
@@ -400,6 +403,63 @@ impl<T> Subscription<T> {
         }
     }
 
+    /// Filters the runtime events sent to the [`Subscription`].
+    ///
+    /// The filter is applied before events enter the subscription stream.
+    /// The function must be a non-capturing closure or function pointer.
+    pub fn with_filter(self, filter: EventFilter) -> Subscription<T>
+    where
+        T: 'static,
+    {
+        struct Filtered<A> {
+            recipe: Box<dyn Recipe<Output = A>>,
+            filter: EventFilter,
+        }
+
+        impl<A> Recipe for Filtered<A>
+        where
+            A: 'static,
+        {
+            type Output = A;
+
+            fn hash(&self, state: &mut Hasher) {
+                TypeId::of::<EventFilter>().hash(state);
+                self.filter.hash(state);
+                self.recipe.hash(state);
+            }
+
+            fn filters(&self) -> Vec<EventFilter> {
+                let mut filters = self.recipe.filters();
+                filters.push(self.filter);
+                filters
+            }
+
+            fn stream(
+                self: Box<Self>,
+                input: EventStream,
+            ) -> BoxStream<Self::Output> {
+                use futures::StreamExt;
+
+                let filter = self.filter;
+
+                self.recipe.stream(Box::pin(input.filter(move |event| {
+                    futures::future::ready(filter(event))
+                })))
+            }
+        }
+
+        Subscription {
+            recipes: self
+                .recipes
+                .into_iter()
+                .map(|recipe| {
+                    Box::new(Filtered { recipe, filter })
+                        as Box<dyn Recipe<Output = T>>
+                })
+                .collect(),
+        }
+    }
+
     /// Returns the amount of recipe units in this [`Subscription`].
     pub fn units(&self) -> usize {
         self.recipes.len()
@@ -442,6 +502,11 @@ pub trait Recipe {
     ///
     /// This is used by runtimes to uniquely identify a [`Subscription`].
     fn hash(&self, state: &mut Hasher);
+
+    /// Returns the runtime event filters of the [`Recipe`].
+    fn filters(&self) -> Vec<EventFilter> {
+        Vec::new()
+    }
 
     /// Executes the [`Recipe`] and produces the stream of events of its
     /// [`Subscription`].
